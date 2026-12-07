@@ -968,6 +968,8 @@ struct anl_s {
     uint32_t pace_burst;
 
     int32_t rx_rttval, rx_srtt, rx_rto;
+    int32_t rx_late;                    /* how much longer than rx_srtt datagrams repaired on the way take (late_ack; 0: none) */
+    uint32_t rx_late_ts;                /* the last of them (| 1) */
     uint32_t ackprog_ts;                /* the last ACK that acknowledged data (| 1): the path still delivers (rto_queued_hold) */
     uint32_t acked_sent_max;            /* the latest send time among the segments acknowledged so far
                                            (since ackprog_ts != 0) */
@@ -1053,6 +1055,7 @@ struct anl_s {
     uint32_t burst_t0, burst_t1;        /* first / last send of its segments */
     uint32_t burst_sw0, burst_sw1;      /* sent_wire before its first / after its last segment */
     uint32_t disp_ts, disp_bytes;       /* its first ACK (0: none yet); bytes acknowledged since */
+    uint32_t disp_hi;                   /* sent_wire before the last of its segments acknowledged in the order sent (rs_sent) */
     uint32_t burst_rtt0;                /* the RTT at its first ACK (at least bbr_rtt) */
     uint32_t burst_bw;                  /* the rate the last measured burst went through at (ACK dispersion), bytes/s */
     uint32_t burst_cur;                 /* ... the current one so far (0: none), taken over by the next burst */
@@ -4094,9 +4097,15 @@ static void burst_on_acked(anl_t *w, const anl_seg *s)
     if (w->disp_ts == 0) {
         w->disp_ts = ts_mark(w);
         w->disp_bytes = 0;
+        w->disp_hi = s->rs_sent;
         w->burst_rtt0 = umax32(w->last_rtt > 0 ? (uint32_t)w->last_rtt : 0, bbr_rtt(w));
         return;
     }
+    /* acknowledged behind a segment sent after it - reordered, or repaired
+       on the way (a relay's hop repair, a hop's round trip late): that says
+       when the repair came, not how fast the burst went through */
+    if (tdiff(s->rs_sent, w->disp_hi) < 0) return;
+    w->disp_hi = s->rs_sent;
     el = (uint32_t)tdiff(w->current, w->disp_ts);
     if (w->last_rtt > 0 && (uint32_t)w->last_rtt > w->burst_rtt0 + bbr_queue_margin(w) + el) {
         /* what it went through at so far, at most 4/5 of the last; half
@@ -4320,9 +4329,43 @@ static void bbr_on_ack(anl_t *w, const bbr_sample *rs)
     bbr_set_cwnd(w);
 }
 
+#define LATE_KEEP_MS 10000      /* rx_late without a late datagram this long: over */
+static void rto_set(anl_t *w)
+{
+    /* + srtt / 4 at least: a BBR probe (gain 1.25 for a round trip) queues up
+       to a quarter of the RTT at once, faster than rttval follows; losses are
+       RACK's job, the RTO is the fallback for tails. Two update intervals at
+       least: the peer's ACK waits up to one for its flush, and a lost ACK's
+       repeat comes one later (write_ack_segs) - with one, the RTO raced both.
+       And as long as a datagram repaired on the way takes (rx_late): its
+       ACK is on the way */
+    uint32_t more = umax32(umax32(2u * (uint32_t)w->interval, 4u * (uint32_t)w->rx_rttval), (uint32_t)w->rx_srtt / 4);
+    if (w->rx_late != 0 && tdiff(w->current, w->rx_late_ts) > LATE_KEEP_MS) w->rx_late = 0;
+    if (w->rx_late != 0) more = umax32(more, (uint32_t)w->rx_late + 2u * (uint32_t)w->interval);
+    w->rx_rto = (int32_t)ubound32(w->rec.rto_min, (uint32_t)w->rx_srtt + more, RTO_MAX);
+}
+
+/* The echo of a datagram that arrived behind one sent after it, rtt after it
+ * was sent: reordered, or repaired on the way (a relay's hop repair resends
+ * what its hop lost, a hop's round trip later, and once more after that).
+ * Not a sample of the path's round trip (rx_ack_seg), but the next such
+ * datagram will take as long, and the RTO waits for it: the longest of the
+ * last ones, an eighth down with each shorter one. Without it the RTO of
+ * the path's round trip fired while the repair was on the way - and an RTO,
+ * unlike RACK, holds the window to what is in flight for a round: 7 such
+ * episodes a minute on a relayed path of 430 ms and 12% loss, key frames
+ * waiting through each. */
+static void late_ack(anl_t *w, int32_t rtt)
+{
+    int32_t extra = rtt - w->rx_srtt;
+    if (w->rx_srtt == 0 || rtt > (int32_t)RTO_MAX || extra <= 0) return;
+    w->rx_late = extra >= w->rx_late ? extra : (7 * w->rx_late + extra) / 8;
+    w->rx_late_ts = nz(w->current);
+    rto_set(w);
+}
+
 static void update_ack(anl_t *w, int32_t rtt, int wake)
 {
-    int32_t rto;
     w->last_rtt = rtt;
     if (w->round_min_rtt == 0 || (uint32_t)rtt < w->round_min_rtt) w->round_min_rtt = umax32((uint32_t)rtt, 1);
     bbr_update_min_rtt(w, rtt, wake);
@@ -4336,13 +4379,7 @@ static void update_ack(anl_t *w, int32_t rtt, int wake)
         w->rx_srtt = (7 * w->rx_srtt + rtt) / 8;
         if (w->rx_srtt < 1) w->rx_srtt = 1;
     }
-    /* + srtt / 4 at least: a BBR probe (gain 1.25 for a round trip) queues up
-       to a quarter of the RTT at once, faster than rttval follows; losses are
-       RACK's job, the RTO is the fallback for tails. Two update intervals at
-       least: the peer's ACK waits up to one for its flush, and a lost ACK's
-       repeat comes one later (write_ack_segs) - with one, the RTO raced both */
-    rto = w->rx_srtt + (int32_t)umax32(umax32(2u * (uint32_t)w->interval, 4u * (uint32_t)w->rx_rttval), (uint32_t)w->rx_srtt / 4);
-    w->rx_rto = (int32_t)ubound32(w->rec.rto_min, (uint32_t)rto, RTO_MAX);
+    rto_set(w);
 }
 
 /* a loss counted from ACK order before the peer's first report: provisional
@@ -4765,7 +4802,8 @@ static void pn_take(anl_t *w, uint32_t pn)
 typedef struct rx_ctx {
     uint32_t ts;            /* the datagram's extended send time */
     uint32_t max_echo;      /* the newest FRESH echo among its ACKs */
-    int had_data, urgent, have_echo, acked, lost;
+    uint32_t late_echo;     /* the oldest FRESH echo older than the newest seen before, of an ACK with news (have_late) */
+    int had_data, urgent, have_echo, have_late, acked, lost;
     bbr_sample rs;
 } rx_ctx;
 
@@ -4901,14 +4939,27 @@ static int rx_ack_seg(anl_t *w, rx_ctx *c, const char **pp, const char *end, int
     if (b1 & ACK_F_WASK) c->urgent = 1;
     st = stream_for_input(w, sid);
     if (st) {
+        /* an echo older than the newest one so far: of a datagram that
+           arrived behind one sent after it - reordered, or repaired on the
+           way (a relay's hop repair resends what its hop lost, a hop's round
+           trip later). Its age is not the path's round trip: as a sample it
+           raised srtt by 50 ms and more, and read as a queue to a burst being
+           measured (burst_on_acked), whose rate was cut a fifth each time -
+           key frames then went out at the average rate. The RTO's alone
+           (late_ack) */
+        int late = ST_ON(w->in_f, IN_F_RACK) && tdiff(ts_echo, w->rack_ts) < 0;
         int fresh_acked = handle_ack(w, st, b1, una24, wnd, ts_echo, rng, p, n, &c->lost, &c->rs);
         c->acked += fresh_acked;
+        if ((b1 & ACK_F_FRESH) && late && fresh_acked > 0 && (!c->have_late || tdiff(ts_echo, c->late_echo) < 0)) {
+            c->late_echo = ts_echo;
+            c->have_late = 1;
+        }
         /* After an input gap, an old buffered ACK with no new
            confirmation cannot restart RTT from a retired flight.
            Keep ordinary and in-window media echoes: retirement
            alone does not make queue delay stale. A new confirmation
            still learns a genuine RTT increase without a fixed cap. */
-        if ((b1 & ACK_F_FRESH) && (fresh_acked > 0 || !ST_ON(w->in_f, IN_F_RTT_RESUME) || tdiff(w->current, ts_echo) <= w->rx_rto) &&
+        if ((b1 & ACK_F_FRESH) && !late && (fresh_acked > 0 || !ST_ON(w->in_f, IN_F_RTT_RESUME) || tdiff(w->current, ts_echo) <= w->rx_rto) &&
             (!c->have_echo || tdiff(ts_echo, c->max_echo) > 0)) {
             c->max_echo = ts_echo;
             c->have_echo = 1;
@@ -5041,6 +5092,7 @@ static int anl_input_plain(anl_t *w, const char *plain, int size)
         if (rtt >= 0 && rtt <= w->rx_rto) ST_CLR(w->in_f, IN_F_RTT_RESUME);
         if (rtt >= 0 && rtt <= (int32_t)RTO_MAX) update_ack(w, rtt, wake);   /* ignore garbage echoes */
     }
+    if (c.have_late && (w->life != ANL_LIFE_NEW)) late_ack(w, tdiff(w->current, c.late_echo));
     if (c.rs.valid && (w->life != ANL_LIFE_NEW)) bbr_on_ack(w, &c.rs);
 
     /* ACK clocking (DESIGN 6.4): the window just opened or RACK found a loss -
@@ -6935,6 +6987,7 @@ static void path_model_reset(anl_t *w)
     anl_stream *st;
     anl_node *n, *nx;
     w->rx_srtt = w->rx_rttval = w->last_rtt = 0;
+    w->rx_late = 0;
     w->rx_rto = (int32_t)umax32(3 * RTO_DEF, w->rec.rto_min);
     w->reo_mult = 1;
     w->round_min_rtt = w->prev_round_min_rtt = 0;
