@@ -84,8 +84,10 @@ static void test_key_sender_purge(void)
 
 /* drop_until_key (DESIGN 7.3): a key frame is kept past max_age, started or
  * waiting (a newer one replaces it with what waits), and so is a frame sent
- * behind a key frame still out; other frames expire as before, behind a kept
- * one too; KEEP_MAX_MS bounds it all. Without drop_until_key, max_age */
+ * behind a key frame still out. The other frames: one waiting to go does not
+ * expire for its age, one sent expires max_age after its first send once it
+ * has been sent again (test_video_frames has the rest); KEEP_MAX_MS bounds
+ * it all. Without drop_until_key, max_age */
 static int keep_discard(char *buf, int len, anl_t *w, void *user)
 {
     (void)buf; (void)len; (void)w; (void)user;
@@ -106,22 +108,22 @@ static void test_key_kept(void)
     opt.flush_on_send = 0; opt.fec = 0; opt.max_age_ms = 100; opt.drop_until_key = 1;
     s = anl_stream_open(w, &opt, &err);
     anl_update(w, 1000);
-    /* a key frame waiting is kept; the P frame waiting behind it expires */
+    /* a key frame waiting is kept, and the P frame waiting behind it */
     CHECK(anl_stream_send_frame(s, ANL_FRAME_KEY, key, sizeof key, NULL) == 0, "K0");
     CHECK(anl_stream_send_frame(s, 0, buf, 1000, NULL) == 0, "P1");
     w->current = 1300;
     semi_drop_check(w, s);
     anl_stream_get_stats(s, &ss);
     h = qfirst_seg(&s->snd_queue);
-    CHECK(ss.frames_dropped == 1 && h && h->fkey && s->nsnd_que == (sizeof key + s->mss - 1) / s->mss,
-          "K0 kept past max_age, P1 behind it expired (%u dropped)", ss.frames_dropped);
-    CHECK(anl_stream_send_frame(s, 0, buf, 1000, NULL) == ANL_EDROPPED, "P2 refused until a key frame");
-    /* a newer key frame replaces the waiting one */
+    CHECK(ss.frames_dropped == 0 && h && h->fkey && s->nsnd_que == (sizeof key + s->mss - 1) / s->mss + 1,
+          "K0 and P1 behind it kept past max_age (%u dropped)", ss.frames_dropped);
+    CHECK(anl_stream_send_frame(s, 0, buf, 1000, NULL) == 0, "P2 accepted behind them");
+    /* a newer key frame replaces what waits */
     CHECK(anl_stream_send_frame(s, ANL_FRAME_KEY, key, sizeof key, NULL) == 0, "K3");
     anl_stream_get_stats(s, &ss);
     h = qfirst_seg(&s->snd_queue);
-    CHECK(ss.frames_dropped == 3 && h && h->frame_no == 3, "K0 replaced by K3 (%u dropped)", ss.frames_dropped);
-    /* started: kept; the P frame waiting behind it expires */
+    CHECK(ss.frames_dropped == 3 && h && h->frame_no == 3, "K0, P1 and P2 replaced by K3 (%u dropped)", ss.frames_dropped);
+    /* started: kept, and the P frame waiting behind it */
     anl_update(w, 1301);
     h = qfirst_seg(&s->snd_queue);
     CHECK(!QEMPTY(&s->snd_buf) && h && !(h->flags & F_HAS_FRAME) && h->fkey, "K3 started");
@@ -129,14 +131,15 @@ static void test_key_kept(void)
     w->current = 1700;
     semi_drop_check(w, s);
     anl_stream_get_stats(s, &ss);
-    CHECK(ss.frames_dropped == 4 && qfirst_seg(&s->snd_queue) == h && !next_frame_after(s, 3),
-          "K3 kept, P4 behind it expired (%u dropped)", ss.frames_dropped);
+    CHECK(ss.frames_dropped == 3 && qfirst_seg(&s->snd_queue) == h && next_frame_after(s, 3),
+          "K3 kept, P4 behind it waits (%u dropped)", ss.frames_dropped);
     /* a path that stopped: KEEP_MAX_MS */
     w->current = 1300 + KEEP_MAX_MS + 1;
     semi_drop_check(w, s);
     anl_stream_get_stats(s, &ss);
-    CHECK(ss.frames_dropped == 5 && QEMPTY(&s->snd_queue) && QEMPTY(&s->snd_buf), "K3 abandoned after KEEP_MAX_MS");
-    /* sent behind a key frame still out: kept; not behind one: expires */
+    CHECK(ss.frames_dropped == 5 && QEMPTY(&s->snd_queue) && QEMPTY(&s->snd_buf), "K3 abandoned after KEEP_MAX_MS, P4 with it (%u dropped)", ss.frames_dropped);
+    /* sent behind a key frame still out: kept; not behind one: sent again once
+       whatever its age, then it expires */
     s = anl_stream_open(w, &opt, &err);
     CHECK(anl_stream_send_frame(s, ANL_FRAME_KEY, buf, 2000, NULL) == 0 && anl_stream_send_frame(s, 0, buf, 2000, NULL) == 0, "K0 P1");
     anl_update(w, w->current + 1);
@@ -144,11 +147,13 @@ static void test_key_kept(void)
     p = QENTRY(s->snd_buf.prev, anl_seg, node);
     CHECK(s->nsnd_que == 0 && k && k->fkey && p && p->frame_no == 1, "both out");
     w->current += 200;
-    CHECK(!semi_expired(w, s, k, 1) && !semi_expired(w, s, p, 1), "K0 and P1 behind it kept past max_age");
+    CHECK(!semi_expired(w, s, k) && !semi_expired(w, s, p), "K0 and P1 behind it kept past max_age");
     snd_unlink(s, k); seg_free(w, k);
     k = qfirst_seg(&s->snd_buf);
     if (k && k->frame_no == 0) { snd_unlink(s, k); seg_free(w, k); }   /* K0 acknowledged */
-    CHECK(semi_expired(w, s, p, 1), "P1 expires once K0 is through");
+    CHECK(!semi_expired(w, s, p), "K0 through: P1 is not given up before it has been sent again");
+    p->xmit = 2;
+    CHECK(semi_expired(w, s, p), "P1 expires once it has been sent again");
     /* without drop_until_key: max_age, key frames too */
     opt.drop_until_key = 0;
     s = anl_stream_open(w, &opt, &err);
@@ -162,8 +167,11 @@ static void test_key_kept(void)
 
 /* A path slower than a key frame per max_age (DESIGN 7.3): given up for its
  * age, the key frame took the GOP and the next one went the same way - not
- * one frame arrived (0 of 465 before). Kept, the key frames arrive; the P
- * frames waiting behind one mostly expire there, as max_age wants */
+ * one frame arrived (0 of 465 at first). With the key frame kept and the P
+ * frames behind it expiring by their age, 23 of 34 key frames arrived and 2
+ * P frames of 433: each expired P frame cost the next key frame. Now the P
+ * frames wait behind the key frame (they are less to send than another one)
+ * and all arrive behind it */
 static void test_key_slow_path(void)
 {
     net n; anl_config ca, cb; anl_stream_opt o, ro; anl_frame_info fi; anl_stream_stats ss;
@@ -195,7 +203,7 @@ static void test_key_slow_path(void)
     }
     anl_stream_get_stats(a, &ss);
     printf("  %d frames (%d key) sent, %u (%u key) received, %u dropped\n", sent, keys, got, got_keys, ss.frames_dropped);
-    CHECK(got_keys >= 10 && got_keys * 2 >= (unsigned)keys, "most key frames arrive (%u of %d)", got_keys, keys);
+    CHECK(got_keys >= 1 && got_keys == (unsigned)keys && got * 10 >= (unsigned)sent * 9, "the key frames and the frames behind them arrive (%u of %d, %u key of %d)", got, sent, got_keys, keys);
     net_stop(&n);
 }
 

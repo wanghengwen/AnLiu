@@ -14,6 +14,7 @@
 #include "bbr_policer.c"
 #include "fec_capacity.c"
 #include "rate_misc.c"
+#include "video_frames.c"
 
 static int test_selected(const char *name, const char *only)
 {
@@ -174,6 +175,7 @@ int main(void)
     RUN(test_close_confirm_lost_replies());
     RUN(test_fec_gate_finite_flight());
     RUN(test_fec_rebuild_reset());
+    RUN(test_video_frames());
     if (g_fail) { printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }
     printf("\nall tests passed\n");
     return 0;

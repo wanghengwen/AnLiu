@@ -214,7 +214,12 @@ typedef struct anl_stream_opt {
     int drop_until_key;         /* semi only: 0; 1 = after a dropped frame drop the non-key frames
                                    up to the next key frame. Key frames are not given up for
                                    max_age_ms (nor a frame sent behind one still out), up to
-                                   10 s; the receiver should set rcv_deadline_ms 0 (DESIGN 7.3) */
+                                   10 s; the receiver should set rcv_deadline_ms 0 (DESIGN 7.3).
+                                   The other frames: max_age_ms counts from a frame's first
+                                   send and only after its first retransmission; frames
+                                   waiting to go are replaced by the next key frame, or cut
+                                   (and refused until one, ANL_EDROPPED) once they have waited
+                                   max_age_ms and are more bytes than the last key frame */
     int rcv_deadline_ms;        /* semi only: -1 (default) = 3/5 of the local max_age_ms, 0 = off,
                                    >0 = max gap wait after later data reveals a missing segment.
                                    Skips to a later frame without waiting for sender FWD;
@@ -305,6 +310,10 @@ typedef struct anl_stream_stats {
     uint32_t frames_discarded;  /* receiver: undecodable frames discarded (rcv_drop_until_key) */
     anl_delay_report rx;        /* receiver: measured here, on what the peer sends */
     anl_delay_report peer;      /* sender: the peer's latest report on what we send */
+    uint32_t frames_out;        /* sender: frames whose first segment went out (cumulative, wraps) */
+    uint32_t wait_out_ms;       /* sender: their waits in the send queue, from anl_stream_send_frame
+                                   to that first transmission (cumulative ms, wraps); frames that
+                                   expire unsent are in frames_dropped instead */
 } anl_stream_stats;
 
 typedef struct anl_s anl_t;
