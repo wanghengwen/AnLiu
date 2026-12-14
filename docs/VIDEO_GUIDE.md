@@ -46,6 +46,10 @@
 
 码率：用 `anl_set_rate_callback` 接收 `target_rate`（应用可发送的载荷速率，已扣除包头、校验包、重传和 10% 余量），据此设置编码器码率。
 
+- 关键帧的大小按 `anl_get_stats` 的 `path_rate` 定（例如它的半秒），不按 `target_rate`：编码器发得比路径能过的少时（静止的桌面、有码率上限的编码器），`target_rate` 不涨，它说的是应用可以持续发多少，不是路径一次能送多少（DESIGN 6.10）。
+- 路径断掉时（在途有数据，一个往返加 1 s 没有任何确认）`target_rate` 降到下限，恢复送达时回到原值：编码器跟随它即可，不需要自己判断断网。
+- 应用自己换了路径（直连与中转之间、另一个网络）时用 `anl_set_option(w, ANL_OPT_PATH, rate)` 告诉连接；`rate` 是这种路径上一次留下的目标码率（换走之前用 `anl_get_option` 读出、按路径种类保存），没有时给 0（DESIGN 10.1）。
+
 ### 3.2 音频流
 
 ```c
@@ -105,7 +109,7 @@ anl_set_accept(w, on_accept);
 
 ## 4. 运行中看什么
 
-- `anl_get_stats`：`target_rate`（编码器码率）、`capacity_short`（链路容量低于媒体，自适应 FEC 暂停）、`srtt` / `min_rtt`。
+- `anl_get_stats`：`target_rate`（编码器码率）、`path_rate`（关键帧的大小）、`capacity_short`（链路容量低于媒体，自适应 FEC 暂停）、`srtt` / `min_rtt`。目标码率低得不合理时看 `rate_why[]`（各种原因的步数）和 `drops[]`（最近几次大幅下调：时刻、前后的值、原因位 `ANL_RATE_*`）、`rate_ceil`（丢包封顶留下的上限）。
 - `anl_stream_get_stats`：发送端 `fec_ratio`（自动模式开门时的名义比例，0 表示 RTT 门关着，关键帧仍可能单独带校验包）、`frames_dropped`（发送端放弃的帧）、`frames_out` / `wait_out_ms`（已开始发送的帧数与它们在发送队列里等待的时间之和，两次读数相减得到这段时间的平均等待）；接收端 `frames_skipped`、`fec_recovered`、`frames_discarded`（`rcv_drop_until_key` 丢弃的不可解码帧）。
 - `peer` / `rx` 时延报告（`report = 1`，两种流默认都开启；自适应 FEC 用它估计丢包，限速器检测用其中的 `rx_bytes` 计算送达率，不要关）：`frame_delay_max_ms` 接近 B 说明在预算边缘。
 

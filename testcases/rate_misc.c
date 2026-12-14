@@ -49,6 +49,7 @@ static void test_target_rate_queued_ack_burst(void)
 {
     anl_t w;
     uint32_t cut, rebound;
+    int i;
     memset(&w, 0, sizeof(w));
     w.mss = 1200;
     w.current = 1000; w.rate.ts = 800;
@@ -57,6 +58,7 @@ static void test_target_rate_queued_ack_burst(void)
     w.rx_srtt = 360;
     w.rate.rtt_ts = 800; w.rate.rtt_min = w.rate.rtt_old = 180;
     w.rate.target = 100000;
+    ST_SET(w.out_f, OUT_F_WAITING); w.rate.backlog = 1;     /* the sender keeps a backlog: the queue is ours */
     w.sent_wire = 10000; w.tx_payload = 10000; w.delivered = 10000;
     rate_update(&w);
     cut = w.rate.target;
@@ -74,8 +76,11 @@ static void test_target_rate_queued_ack_burst(void)
     w.current += 200;
     w.sent_wire += 4000; w.tx_payload += 4000; w.delivered += 4000;
     rate_update(&w);
-    CHECK(w.rate.target < rebound / 2,
-          "upward smoothing does not delay a further delivery cut (%u -> %u)", rebound, w.rate.target);
+    /* ... by at most half a step: one step's ACKs may be held back (a dozing
+       receiver), and a step that halves twice has the target at the floor
+       before the next ACK batch says otherwise */
+    CHECK(w.rate.target < rebound && w.rate.target >= rebound / 2,
+          "upward smoothing does not delay a further delivery cut, of half a step at most (%u -> %u)", rebound, w.rate.target);
 
     /* Sustained delivery loss has a separate ceiling based on several
        steps. A single sparse ACK step must not lock the encoder far below
@@ -83,9 +88,11 @@ static void test_target_rate_queued_ack_burst(void)
     w.current += 200;
     w.rate.steps = 5;
     w.rate.target = 20000;
-    w.rate.pay_avg_prev = w.rate.pay_avg = 160000;
+    w.rate.pay_avg = 160000;
+    for (i = 0; i < 8; i++) w.rate.pay_hist[i] = 160000;
     w.rate.dlv_avg = 80000;
     ST_SET(w.rate.f, CS_F_LOSS);
+    w.rate.short_steps = 1;                                 /* delivery short on the step before too: the cap applies */
     w.sent_wire += 40000; w.tx_payload += 40000;
     w.delivered += 40000; w.rate.delivered_pay += 40000;
     rate_update(&w);
@@ -96,6 +103,7 @@ static void test_target_rate_queued_ack_burst(void)
 static void test_target_rate_reports(void)
 {
     anl_t w;
+    int i;
     memset(&w, 0, sizeof(w));
     w.rate.share = 256;
     w.rx_srtt = 100;
@@ -145,25 +153,35 @@ static void test_target_rate_reports(void)
     w.rx_srtt = 360; w.rate.rtt_min = w.rate.rtt_old = 100;
     w.current = w.prx_at = w.rate.ts = w.rate.rtt_ts = 800;
     ST_SET(w.in_f, IN_F_PRX); w.prx_ms = 1000; w.prx_bytes = 100000;
-    w.rate.target = 300000; w.rate.delivered_pay = 60000;
-    w.rate.steps = 5; w.rate.dlv_avg = w.rate.pay_avg = w.rate.pay_avg_prev = 300000;
+    w.rate.target = 120000; w.rate.delivered_pay = 60000;
+    w.rate.steps = 5; w.rate.dlv_avg = w.rate.pay_avg = 300000;
+    for (i = 0; i < 8; i++) w.rate.pay_hist[i] = 300000;
+    ST_SET(w.out_f, OUT_F_WAITING); w.rate.backlog = 1;     /* the sender keeps a backlog: the queue is ours */
     (void)rate_report_pay(&w);
     w.current = w.prx_at = 1000; w.prx_ms += 200; w.prx_bytes += 20000;
     w.sent_wire = 60000; w.tx_payload = 60000; w.delivered = 60000;
     rate_update(&w);
-    CHECK(w.rate.target == 270000, "arrival alone cannot replace feedback while the model is still stale (%u)", w.rate.target);
+    /* the ACKs' 300 kB/s less the margin and the queue's share of the round
+       trip (100 of 360 ms); the report's 100 kB/s would give 25000, bounded
+       by half a step: 60000 */
+    CHECK(w.rate.target == 75000, "arrival alone cannot replace feedback while the model is still stale (%u)", w.rate.target);
     w.current = w.prx_at = 1200; w.prx_ms += 200; w.prx_bytes += 20000;
     w.sent_wire += 20000; w.tx_payload += 20000;
     w.btl_bw = 125000;
     ST_SET(w.rate.f, CS_F_SHORT | CS_F_LOSS);
     w.rate.dlv_avg = 1000;
     rate_update(&w);
-    CHECK(w.rate.target == 90000, "expired ACKs do not hide a draining queue (%u)", w.rate.target);
+    /* the report's 100 kB/s, not the ACKs' nothing; less the margin and the
+       queue's share it is 25000, and the step takes half at most */
+    CHECK(w.rate.target == 37500, "expired ACKs do not hide a draining queue (%u)", w.rate.target);
     w.current = w.prx_at = 1400; w.prx_ms += 200; w.prx_bytes += 20000;
     w.sent_wire += 20000; w.tx_payload += 20000;
     w.rx_srtt = 100; w.rate.dlv_avg = 20000;
     rate_update(&w);
-    CHECK(w.rate.target == 48000, "without a queue the ACK ceiling and minimum window still apply (%u)", w.rate.target);
+    /* no queue shows: what is delivered caps the target only under heavy
+       loss (a policer keeps no queue), which this is not - it grows again,
+       at 25%/s */
+    CHECK(w.rate.target == 39375, "without a queue the target grows again, no cap by the ACKs (%u)", w.rate.target);
 }
 
 static void test_target_rate(void)

@@ -240,6 +240,41 @@ typedef struct anl_frame_info {
 /*---------------------------------------------------------------------
  * statistics
  *---------------------------------------------------------------------*/
+/* target_rate's steps (DESIGN 6.10): what set a step's target and what it
+   went by, one bit each - counted in anl_stats.rate_why (rate_why[k]: steps
+   with bit k), kept with a step that took over a quarter off the target
+   (anl_rate_drop.why) */
+#define ANL_RATE_QUEUE      0x0001  /* srtt well above its minimum by our load: the queue branch */
+#define ANL_RATE_CUT        0x0002  /* ... and the target cut to what the path delivers */
+#define ANL_RATE_CAP        0x0004  /* capped at the payload delivered: delivery short with a queue, or over a
+                                       quarter lost - then a new ceiling */
+#define ANL_RATE_HOLD       0x0008  /* held: the application sent under 4/5 of the target */
+#define ANL_RATE_FLOOR      0x0010  /* at the floor, BBR's smallest window */
+#define ANL_RATE_SHORT      0x0020  /* in the capacity-short state */
+#define ANL_RATE_NOEV       0x0040  /* held: srtt above its minimum without evidence that our load made the queue */
+#define ANL_RATE_DEEP       0x0080  /* set under half the last target */
+#define ANL_RATE_RESTORE    0x0100  /* back towards the target before a stall */
+#define ANL_RATE_EV_BACKLOG 0x0200  /* evidence the queue is ours: a sender backlog kept */
+#define ANL_RATE_EV_ROUNDS  0x0400  /* ... loaded rounds with a queue in a row */
+#define ANL_RATE_EV_SHORT   0x0800  /* ... delivery short on two steps in a row, the application not idle;
+                                       or over a quarter lost on two */
+#define ANL_RATE_SHORT1     0x1000  /* delivery short on this step (under 3/4 of what was sent a round trip
+                                       earlier, or capacity short) */
+#define ANL_RATE_LOSSY      0x2000  /* over a quarter lost on this step */
+#define ANL_RATE_CEIL       0x4000  /* held under the ceiling a cap left */
+#define ANL_RATE_GONE       0x8000  /* the path gone (nothing acknowledged for a round trip and a second), or
+                                       back and its loss not shown yet */
+#define ANL_RATE_EV         (ANL_RATE_EV_BACKLOG | ANL_RATE_EV_ROUNDS | ANL_RATE_EV_SHORT)
+#define ANL_RATE_WHYS       16
+/* a step that set the target under 3/4 of the one before (anl_stats.drops):
+   when (ms clock), the targets before and after, the model's rate and the
+   target before the cap at delivery (bytes/s), srtt and its minimum (ms) */
+#define ANL_RATE_DROPS 8
+typedef struct {
+    uint32_t ts, last, target, model, branch, srtt, rmin;
+    uint16_t why;               /* ANL_RATE_* */
+} anl_rate_drop;
+
 typedef struct anl_stats {
     uint32_t srtt, rttval, rto;         /* ms */
     uint32_t cwnd, inflight;            /* segments */
@@ -259,7 +294,16 @@ typedef struct anl_stats {
     uint32_t target_rate;               /* payload bytes/s the application may send over all streams:
                                            bw_estimate less headers, FEC parities, retransmissions and
                                            a 10% margin; ordinary growth at most 25%/s,
-                                           including app-limited probing (DESIGN 6.10) */
+                                           including app-limited probing (DESIGN 6.10). While the path
+                                           is gone - nothing acknowledged for a round trip and a second
+                                           with segments in flight - the smallest window's rate, and
+                                           what it was again with the first delivery */
+    uint32_t path_rate;                 /* payload bytes/s the path is taken to carry: what target_rate
+                                           would be with the application sending all of it. target_rate
+                                           itself while evidence holds it down (capacity short, a ceiling,
+                                           for 15 s a queue's cut or a cap at what is delivered). For the
+                                           size of a burst - a key frame - not for a steady rate
+                                           (DESIGN 6.10) */
     uint32_t rcv_bytes;                 /* bytes held in all receive buffers */
     uint64_t tx_datagrams, rx_datagrams;
     uint64_t rx_auth_fail, rx_stale;    /* ANL_EAUTH / ANL_ESTALE drops */
@@ -273,6 +317,36 @@ typedef struct anl_stats {
                                            anl_stream_close yet. An open fails with ANL_EBUSY, and a peer's
                                            open is refused, once streams + streams_held + streams_closing
                                            (peer's open: streams + streams_held) reaches ANL_MAX_STREAMS */
+    /* target_rate's steps (every 200 ms) since the start, and those with each
+       ANL_RATE_* bit - a step may count under several; the last ANL_RATE_DROPS
+       that set the target under 3/4 of the one before,
+       drops[(drop_n - k) % ANL_RATE_DROPS] the k-th last (diagnostics) */
+    uint32_t rate_steps, rate_why[ANL_RATE_WHYS];
+    uint32_t drop_n;
+    anl_rate_drop drops[ANL_RATE_DROPS];
+    uint32_t rate_queue_ms;             /* srtt above its minimum at the last step */
+    uint32_t rate_pay_avg, rate_dlv_avg; /* payload sent / delivered, bytes/s, over the last steps */
+    uint32_t rate_ceil, rate_ceil_ms;   /* the ceiling a cap left, payload bytes/s, and how long it holds in all (0: none now) */
+    /* Diagnostics: what the bandwidth estimate is made of and what lowered it
+       (counts since the start) */
+    uint32_t est_btl, est_lo;           /* the filter's max and the loss bound (0: none), bytes/s */
+    int      est_lt_state;              /* long-term policer detection: 0 watching, else testing / policed */
+    uint32_t est_lt_rate;               /* ... its rate, bytes/s */
+    uint32_t est_loss;                  /* smoothed per-round loss, 1/256 */
+    uint32_t est_reset, est_trim;       /* the filter restarted from / trimmed to a rate */
+    uint32_t est_lo_cuts;               /* congestive rounds that set the loss bound below the estimate */
+    uint32_t est_policed;               /* policer verdicts */
+    uint32_t est_expire;                /* filter advances that halved the estimate (its peak aged out) */
+    uint32_t est_measured;              /* app-limited samples behind a standing queue counted as measuring the path */
+    uint32_t est_small;                 /* samples that sent and delivered under BBR's smallest window, kept out of
+                                           the bandwidth filter */
+    uint32_t est_small_queued;          /* ... app-limited behind a queue, not counted as measuring the path */
+    /* the last rate sample the bandwidth filter took under an eighth of the
+       estimate (diagnostics): bytes/s, bytes delivered and sent over it, its send and
+       ACK intervals and round trip (ms), segments in flight at its ACK */
+    uint32_t low_n, low_bw, low_delivered, low_sent;
+    int32_t  low_send_el, low_ack_el, low_rtt;
+    uint32_t low_inflight;
 } anl_stats;
 
 /* delay seen by a stream's receiver (DESIGN 6.9). Delays are relative to the
@@ -353,7 +427,8 @@ typedef void (*anl_report_fn)(anl_t *w, anl_stream_t *s, const anl_delay_report 
 
 /* Options that can change while the connection runs (anl_set_option), for a
  * connection that moves between carriers - UDP and a reliable stream such as
- * TCP / WebSocket. The first three are the whole of the difference between them. */
+ * TCP / WebSocket - or between paths under one (ANL_OPT_PATH). The first three
+ * are the whole of the difference between the carriers. */
 #define ANL_OPT_MTU             1   /* datagram size, ANL_MTU_MIN .. mtu_max.
                                        Segments cut afterwards use it; ones already cut keep their size and
                                        go out in a datagram as large as they need (at most mtu_max), so
@@ -373,6 +448,18 @@ typedef void (*anl_report_fn)(anl_t *w, anl_stream_t *s, const anl_delay_report 
                                        ANL_OPT_MTU is not part of it - set it with the switch */
 #define ANL_CARRIER_DGRAM       0
 #define ANL_CARRIER_STREAM      1
+#define ANL_OPT_PATH            6   /* set: the path under the carrier is another one - a relay in place
+                                       of the direct path or the reverse, another network. As a carrier
+                                       switch - the RTT, RTO and bandwidth model start over, what is
+                                       unacknowledged is retransmitted once - with the carrier and its
+                                       settings kept. What the target rate learned of the old path (the RTT
+                                       minimum, a ceiling, the target before a stall, capacity short) goes;
+                                       the target itself stays until the new path is measured (value 0),
+                                       or starts at the value, payload bytes/s: what a path of the new
+                                       one's kind was left with.
+                                       get: what this path is left with, to start the next of its kind -
+                                       its target, the one before a stall it is in; 0 while it has shown
+                                       nothing of itself (the target is the one it started with) */
 
 void anl_config_default(anl_config *cfg, int role);
 void anl_stream_opt_default(anl_stream_opt *opt, int mode);
